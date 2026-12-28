@@ -1,6 +1,6 @@
 [package]
 name = "ytmwave"
-version = "0.1.0"
+version = "0.1.1"
 description = "A fast, lightweight native Windows desktop music client with reactive vocal glow, wave seekbar, and synced lyrics."
 license = "MIT"
 repository = "https://github.com/somedev277/YTMWave"

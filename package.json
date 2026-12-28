@@ -1,6 +1,6 @@
 {
   "name": "ytmwave",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "A fast, lightweight native Windows desktop client featuring reactive vocal glow, a One UI-inspired wave seekbar, and synced karaoke lyrics.",
   "license": "MIT",

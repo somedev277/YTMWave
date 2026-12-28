@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/bin/
+*.exe
+*.msi
+*.pdb
+
+# Sensitive / local session data
+auth.json
+*.auth.json
+.env
+.env.*
+cookies.txt
+
+# Logs & temporary files
+*.log
+npm-debug.log*
+*.tmp
+ytmwave-cache/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

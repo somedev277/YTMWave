@@ -177,6 +177,49 @@ impl InnerTubeClient {
         Ok(PublicAccount::from(&snapshot))
     }
 
+    pub async fn update_cookies_only(
+        &self,
+        cookie_header: String,
+        sapisid: String,
+    ) -> Result<(PublicAccount, bool), String> {
+        let mut guard = self.auth.write().await;
+        let was_expired = guard.session_expired || !guard.logged_in;
+        let changed = guard.cookie_header != cookie_header || guard.sapisid != sapisid;
+        guard.cookie_header = cookie_header;
+        guard.sapisid = sapisid;
+        guard.logged_in = !guard.sapisid.is_empty();
+        guard.session_expired = false;
+        let snapshot = guard.clone();
+        drop(guard);
+        if changed || was_expired {
+            self.persist(&snapshot)?;
+        }
+        Ok((PublicAccount::from(&snapshot), was_expired))
+    }
+
+    pub async fn auth_snapshot(&self) -> (bool, bool, String, String) {
+        let guard = self.auth.read().await;
+        (
+            guard.logged_in,
+            guard.session_expired,
+            guard.cookie_header.clone(),
+            guard.sapisid.clone(),
+        )
+    }
+
+    pub async fn is_session_expired(&self) -> bool {
+        let guard = self.auth.read().await;
+        guard.logged_in && guard.session_expired
+    }
+
+    pub async fn verify_current_session(&self) -> bool {
+        let (logged_in, _, cookie_header, sapisid) = self.auth_snapshot().await;
+        if !logged_in {
+            return false;
+        }
+        self.verify_cookies_live(&cookie_header, &sapisid).await
+    }
+
     pub async fn verify_cookies_live(&self, cookie_header: &str, sapisid: &str) -> bool {
         if cookie_header.is_empty() || sapisid.is_empty() {
             return false;
@@ -303,9 +346,7 @@ impl InnerTubeClient {
         }
 
         let resp = req.send().await.map_err(|e| format!("Network error: {}", e))?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-            || resp.status() == reqwest::StatusCode::FORBIDDEN
-        {
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             if auth.logged_in {
                 self.mark_session_expired(true).await;
             }
@@ -324,9 +365,14 @@ impl InnerTubeClient {
 
         if auth.logged_in && !set_cookies.is_empty() {
             let merged = merge_set_cookies(&auth.cookie_header, &set_cookies);
-            if merged != auth.cookie_header {
+            let next_sapisid = extract_sapisid(&merged);
+            let sapisid_changed = matches!(&next_sapisid, Some(s) if s != &auth.sapisid);
+            if merged != auth.cookie_header || sapisid_changed {
                 let mut guard = self.auth.write().await;
                 guard.cookie_header = merged;
+                if let Some(s) = next_sapisid {
+                    guard.sapisid = s;
+                }
                 let snapshot = guard.clone();
                 drop(guard);
                 let _ = self.persist(&snapshot);
@@ -762,6 +808,26 @@ impl InnerTubeClient {
     }
 }
 
+fn extract_sapisid(cookie_header: &str) -> Option<String> {
+    let mut fallback = None;
+    for part in cookie_header.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if key == "SAPISID" {
+                return Some(val.to_string());
+            }
+            if key == "__Secure-3PAPISID" && fallback.is_none() {
+                fallback = Some(val.to_string());
+            }
+        }
+    }
+    fallback
+}
+
 fn merge_set_cookies(existing: &str, set_cookies: &[String]) -> String {
     let mut order: Vec<String> = Vec::new();
     let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -778,19 +844,34 @@ fn merge_set_cookies(existing: &str, set_cookies: &[String]) -> String {
     }
 
     for raw in set_cookies {
-        let Some(first) = raw.split(';').next() else {
+        let mut segments = raw.split(';');
+        let Some(first) = segments.next() else {
             continue;
         };
-        if let Some((k, v)) = first.trim().split_once('=') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            if !key.is_empty() && !val.is_empty() && val != "EXPIRED" {
-                if !map.contains_key(&key) {
-                    order.push(key.clone());
-                }
-                map.insert(key, val);
-            }
+        let Some((k, v)) = first.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_string();
+        let val = v.trim().to_string();
+        if key.is_empty() {
+            continue;
         }
+        let max_age_zero = segments.any(|attr| {
+            let low = attr.trim().to_ascii_lowercase();
+            low == "max-age=0" || low.starts_with("max-age=-")
+        });
+        if max_age_zero
+            || val.is_empty()
+            || val.eq_ignore_ascii_case("EXPIRED")
+            || val.eq_ignore_ascii_case("deleted")
+        {
+            map.remove(&key);
+            continue;
+        }
+        if !map.contains_key(&key) {
+            order.push(key.clone());
+        }
+        map.insert(key, val);
     }
 
     order
@@ -1928,5 +2009,26 @@ mod tests {
         let res = dedup_tracks(items, None);
         let ids: Vec<&str> = res.iter().map(|t| t.video_id.as_str()).collect();
         assert_eq!(ids, vec!["3", "5", "6"]);
+    }
+
+    #[test]
+    fn merges_and_expires_cookies_and_extracts_sapisid() {
+        let initial = "SAPISID=old_sap; __Secure-1PSIDTS=old_ts; __Secure-3PAPISID=fb_sap; KEEP=1";
+        let set_cookies = vec![
+            "__Secure-1PSIDTS=new_ts; Path=/; Secure".to_string(),
+            "SAPISID=new_sap; Path=/; Secure".to_string(),
+            "KEEP=gone; Max-Age=0; Path=/".to_string(),
+            "EXTRA=val; Path=/".to_string(),
+        ];
+        let merged = merge_set_cookies(initial, &set_cookies);
+        assert_eq!(
+            merged,
+            "SAPISID=new_sap; __Secure-1PSIDTS=new_ts; __Secure-3PAPISID=fb_sap; EXTRA=val"
+        );
+        assert_eq!(extract_sapisid(&merged).as_deref(), Some("new_sap"));
+        assert_eq!(
+            extract_sapisid("__Secure-3PAPISID=fb_only; SID=abc").as_deref(),
+            Some("fb_only")
+        );
     }
 }

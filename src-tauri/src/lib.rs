@@ -21,6 +21,7 @@ struct AppState {
     lyrics: LyricsClient,
     voice: VoiceMeterHandle,
     allow_exit: AtomicBool,
+    auth_refreshing: AtomicBool,
 }
 
 fn is_safe_video_id(vid: &str) -> bool {
@@ -201,6 +202,159 @@ fn start_media_hotkeys(app: AppHandle) {
     });
 }
 
+fn read_youtube_cookies(win: &tauri::WebviewWindow) -> Option<(String, String)> {
+    let urls = [
+        "https://music.youtube.com",
+        "https://www.youtube.com",
+        "https://youtube.com",
+    ];
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for raw in urls {
+        if let Ok(url) = raw.parse::<tauri::Url>() {
+            if let Ok(cookies) = win.cookies_for_url(url) {
+                for c in cookies {
+                    let name = c.name().to_string();
+                    if !pairs.iter().any(|(k, _)| k == &name) {
+                        pairs.push((name, c.value().to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let sapisid = pairs
+        .iter()
+        .find(|(k, v)| k == "SAPISID" && !v.is_empty())
+        .or_else(|| pairs.iter().find(|(k, v)| k == "__Secure-3PAPISID" && !v.is_empty()))
+        .map(|(_, v)| v.clone())?;
+    let header = pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, v))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some((header, sapisid))
+}
+
+async fn try_refresh_auth_from_webview(app: &AppHandle, open_hidden_if_needed: bool) -> bool {
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    let (logged_in, was_expired, current_header, _) = state.innertube.auth_snapshot().await;
+    if !logged_in {
+        return false;
+    }
+    if state.auth_refreshing.swap(true, Ordering::SeqCst) {
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if !state.auth_refreshing.load(Ordering::SeqCst) {
+                return !state.innertube.is_session_expired().await;
+            }
+        }
+        return !state.innertube.is_session_expired().await;
+    }
+
+    struct RefreshGuard<'a>(&'a AtomicBool);
+    impl Drop for RefreshGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = RefreshGuard(&state.auth_refreshing);
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        if let Some((header, sapisid)) = read_youtube_cookies(&main_win) {
+            if header != current_header || was_expired {
+                if state.innertube.verify_cookies_live(&header, &sapisid).await {
+                    if let Ok((account, should_notify)) =
+                        state.innertube.update_cookies_only(header, sapisid).await
+                    {
+                        if should_notify {
+                            let _ = app.emit("auth-changed", account);
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
+    if !open_hidden_if_needed || app.get_webview_window("yt-login").is_some() {
+        return false;
+    }
+
+    let Ok(url) = "https://music.youtube.com/".parse::<tauri::Url>() else {
+        return false;
+    };
+    let refresh_win = match WebviewWindowBuilder::new(app, "yt-refresh", WebviewUrl::External(url))
+        .title("YTMWave Session")
+        .inner_size(320.0, 240.0)
+        .visible(false)
+        .skip_taskbar(true)
+        .decorations(false)
+        .additional_browser_args(WEBVIEW_ARGS)
+        .initialization_script(
+            "try{HTMLMediaElement.prototype.play=function(){return Promise.resolve();};}catch(e){}",
+        )
+        .build()
+    {
+        Ok(w) => w,
+        Err(_) => return false,
+    };
+
+    let mut refreshed = false;
+    let mut last_checked = String::new();
+    for attempt in 0..14 {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        if app.get_webview_window("yt-refresh").is_none()
+            || app.get_webview_window("yt-login").is_some()
+        {
+            break;
+        }
+        if let Some((header, sapisid)) = read_youtube_cookies(&refresh_win) {
+            let cookies_changed = header != current_header;
+            if !cookies_changed && attempt < 3 {
+                continue;
+            }
+            if header == last_checked {
+                continue;
+            }
+            last_checked = header.clone();
+            if state.innertube.verify_cookies_live(&header, &sapisid).await {
+                if let Ok((account, should_notify)) =
+                    state.innertube.update_cookies_only(header, sapisid).await
+                {
+                    if should_notify {
+                        let _ = app.emit("auth-changed", account);
+                    }
+                }
+                refreshed = true;
+                break;
+            }
+        }
+    }
+
+    let _ = refresh_win.close();
+    refreshed
+}
+
+fn start_auth_keepalive(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        loop {
+            if let Some(state) = app.try_state::<AppState>() {
+                let (logged_in, session_expired, _, _) = state.innertube.auth_snapshot().await;
+                if logged_in {
+                    if session_expired || !state.innertube.verify_current_session().await {
+                        let _ = try_refresh_auth_from_webview(&app, true).await;
+                    } else {
+                        let _ = try_refresh_auth_from_webview(&app, false).await;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(25 * 60)).await;
+        }
+    });
+}
+
 fn clear_google_webview_cookies(app: &AppHandle) {
     let Some(win) = app.get_webview_window("main") else {
         return;
@@ -236,8 +390,17 @@ async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), Stri
 }
 
 #[tauri::command]
-async fn refresh_account(state: State<'_, AppState>) -> Result<PublicAccount, String> {
-    state.innertube.refresh_account_profile().await
+async fn refresh_account(app: AppHandle, state: State<'_, AppState>) -> Result<PublicAccount, String> {
+    match state.innertube.refresh_account_profile().await {
+        Ok(acc) if !acc.session_expired => Ok(acc),
+        _ => {
+            if try_refresh_auth_from_webview(&app, true).await {
+                state.innertube.refresh_account_profile().await
+            } else {
+                Ok(state.innertube.public_account().await)
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -256,9 +419,8 @@ async fn open_login_window(app: AppHandle, state: State<'_, AppState>) -> Result
         return Ok(());
     }
 
-    let acc = state.innertube.public_account().await;
-    if !acc.logged_in || acc.session_expired {
-        clear_google_webview_cookies(&app);
+    if let Some(refresh_win) = app.get_webview_window("yt-refresh") {
+        let _ = refresh_win.close();
     }
 
     let hl = state.innertube.locale().await;
@@ -285,45 +447,20 @@ async fn open_login_window(app: AppHandle, state: State<'_, AppState>) -> Result
 
     let app_handle = app.clone();
     tokio::spawn(async move {
-        let target_url: tauri::Url = "https://music.youtube.com".parse().unwrap();
-        let google_url: tauri::Url = "https://www.youtube.com".parse().unwrap();
         let mut last_checked = String::new();
         for _ in 0..300 {
             tokio::time::sleep(Duration::from_millis(900)).await;
             if app_handle.get_webview_window("yt-login").is_none() {
                 break;
             }
-            let mut pairs: Vec<(String, String)> = Vec::new();
-            if let Ok(cookies) = login_win.cookies_for_url(target_url.clone()) {
-                for c in cookies {
-                    pairs.push((c.name().to_string(), c.value().to_string()));
-                }
-            }
-            if let Ok(cookies) = login_win.cookies_for_url(google_url.clone()) {
-                for c in cookies {
-                    if !pairs.iter().any(|(k, _)| k == c.name()) {
-                        pairs.push((c.name().to_string(), c.value().to_string()));
-                    }
-                }
-            }
-
-            let sapisid = pairs
-                .iter()
-                .find(|(k, _)| k == "SAPISID" || k == "__Secure-3PAPISID")
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
-
             let on_music = login_win
                 .url()
                 .map(|u| u.host_str().unwrap_or("").contains("music.youtube.com"))
                 .unwrap_or(false);
-
-            if !sapisid.is_empty() && on_music {
-                let header = pairs
-                    .iter()
-                    .map(|(k, v)| format!("{}={}", k, v))
-                    .collect::<Vec<_>>()
-                    .join("; ");
+            if !on_music {
+                continue;
+            }
+            if let Some((header, sapisid)) = read_youtube_cookies(&login_win) {
                 if header == last_checked {
                     continue;
                 }
@@ -344,8 +481,12 @@ async fn open_login_window(app: AppHandle, state: State<'_, AppState>) -> Result
 }
 
 #[tauri::command]
-async fn get_home(state: State<'_, AppState>, params: Option<String>) -> Result<HomeFeed, String> {
-    state.innertube.get_home_feed("FEmusic_home", params.as_deref(), 4).await
+async fn get_home(app: AppHandle, state: State<'_, AppState>, params: Option<String>) -> Result<HomeFeed, String> {
+    let feed = state.innertube.get_home_feed("FEmusic_home", params.as_deref(), 4).await;
+    if state.innertube.is_session_expired().await && try_refresh_auth_from_webview(&app, true).await {
+        return state.innertube.get_home_feed("FEmusic_home", params.as_deref(), 4).await;
+    }
+    feed
 }
 
 #[tauri::command]
@@ -354,13 +495,21 @@ async fn get_explore(state: State<'_, AppState>) -> Result<HomeFeed, String> {
 }
 
 #[tauri::command]
-async fn get_library_playlists(state: State<'_, AppState>) -> Result<Vec<PlaylistSummary>, String> {
-    state.innertube.get_library_playlists().await
+async fn get_library_playlists(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<PlaylistSummary>, String> {
+    let playlists = state.innertube.get_library_playlists().await;
+    if state.innertube.is_session_expired().await && try_refresh_auth_from_webview(&app, true).await {
+        return state.innertube.get_library_playlists().await;
+    }
+    playlists
 }
 
 #[tauri::command]
-async fn get_playlist(state: State<'_, AppState>, browse_id: String) -> Result<PlaylistDetail, String> {
-    state.innertube.get_playlist(&browse_id).await
+async fn get_playlist(app: AppHandle, state: State<'_, AppState>, browse_id: String) -> Result<PlaylistDetail, String> {
+    let detail = state.innertube.get_playlist(&browse_id).await;
+    if state.innertube.is_session_expired().await && try_refresh_auth_from_webview(&app, true).await {
+        return state.innertube.get_playlist(&browse_id).await;
+    }
+    detail
 }
 
 #[tauri::command]
@@ -415,6 +564,68 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 const RUN_REG_NAME: &str = "YTMWave";
+const AUTOSTART_ARG: &str = "--autostart";
+
+fn is_launched_hidden() -> bool {
+    std::env::args().any(|a| {
+        let low = a.to_ascii_lowercase();
+        low == AUTOSTART_ARG || low == "--minimized" || low == "--hidden"
+    })
+}
+
+#[cfg(windows)]
+fn autostart_command_value() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(format!("\"{}\" {}", exe.to_string_lossy(), AUTOSTART_ARG))
+}
+
+#[cfg(windows)]
+async fn migrate_autostart_flag() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut query = tokio::process::Command::new("reg.exe");
+    query.args(["query", RUN_REG_KEY, "/v", RUN_REG_NAME]);
+    query.creation_flags(CREATE_NO_WINDOW);
+    let Ok(output) = query.output().await else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(raw_value) = stdout
+        .lines()
+        .find_map(|line| line.split_once("REG_SZ").map(|(_, v)| v.trim()))
+    else {
+        return;
+    };
+    let raw_lower = raw_value.to_ascii_lowercase();
+    if raw_lower.contains(AUTOSTART_ARG) {
+        return;
+    }
+    let exe_lower = exe.to_string_lossy().to_ascii_lowercase();
+    if raw_value.trim_matches('"').to_ascii_lowercase() != exe_lower {
+        return;
+    }
+    let Ok(value) = autostart_command_value() else {
+        return;
+    };
+    let mut update = tokio::process::Command::new("reg.exe");
+    update.args([
+        "add",
+        RUN_REG_KEY,
+        "/v",
+        RUN_REG_NAME,
+        "/t",
+        "REG_SZ",
+        "/d",
+        &value,
+        "/f",
+    ]);
+    update.creation_flags(CREATE_NO_WINDOW);
+    let _ = update.output().await;
+}
 
 #[tauri::command]
 async fn get_autostart() -> Result<bool, String> {
@@ -438,8 +649,7 @@ async fn set_autostart(enabled: bool) -> Result<bool, String> {
     {
         let mut cmd = tokio::process::Command::new("reg.exe");
         if enabled {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let value = format!("\"{}\"", exe.to_string_lossy());
+            let value = autostart_command_value()?;
             cmd.args([
                 "add",
                 RUN_REG_KEY,
@@ -501,11 +711,19 @@ fn build_tray_menu(app: &AppHandle, is_es: bool) -> tauri::Result<tauri::menu::M
 
 #[tauri::command]
 async fn add_to_playlist(
+    app: AppHandle,
     state: State<'_, AppState>,
     playlist_id: String,
     video_id: String,
 ) -> Result<(), String> {
-    state.innertube.add_to_playlist(&playlist_id, &video_id).await
+    let res = state.innertube.add_to_playlist(&playlist_id, &video_id).await;
+    if res.is_err()
+        && state.innertube.is_session_expired().await
+        && try_refresh_auth_from_webview(&app, true).await
+    {
+        return state.innertube.add_to_playlist(&playlist_id, &video_id).await;
+    }
+    res
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -547,19 +765,30 @@ pub fn run() {
             #[cfg(windows)]
             start_media_hotkeys(app.handle().clone());
 
+            #[cfg(windows)]
+            tauri::async_runtime::spawn(migrate_autostart_flag());
+
             app.manage(AppState {
                 innertube: InnerTubeClient::new(auth_path),
                 audio,
                 lyrics: LyricsClient::new(),
                 voice,
                 allow_exit: AtomicBool::new(false),
+                auth_refreshing: AtomicBool::new(false),
             });
 
+            start_auth_keepalive(app.handle().clone());
+
+            let launched_hidden = is_launched_hidden();
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(target_os = "windows")]
                 {
                     let _ = window_vibrancy::apply_mica(&window, Some(true))
                         .or_else(|_| window_vibrancy::apply_acrylic(&window, Some((10, 11, 17, 210))));
+                }
+                if !launched_hidden {
+                    let _ = window.show();
+                    let _ = window.set_focus();
                 }
             }
 
